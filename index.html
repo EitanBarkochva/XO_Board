@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>בקר-לי 8051 — סימולטור לימודי</title>
+  <style>
+    :root { font-family: Arial, sans-serif; }
+    body { margin: 0; background:#f5f7fb; color:#1f2937; }
+    header { background:#0f172a; color:#fff; padding:14px 18px; font-weight:700; }
+    .layout { display:grid; grid-template-columns: 1.1fr 0.9fr; gap:12px; padding:12px; }
+    .panel { background:#fff; border-radius:10px; padding:10px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+    h2 { margin: 0 0 8px; font-size:1rem; }
+    textarea { width:100%; min-height:220px; font-family:monospace; font-size:14px; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+    button { border:0; border-radius:8px; padding:8px 12px; cursor:pointer; background:#1d4ed8; color:#fff; }
+    button.secondary { background:#475569; }
+    .registers { display:grid; grid-template-columns: repeat(4, minmax(80px,1fr)); gap:6px; }
+    .reg { border:1px solid #e2e8f0; padding:6px; border-radius:8px; }
+    .reg b { display:block; font-size:12px; color:#475569; }
+    .reg span { font-family:monospace; font-size:15px; }
+    .changed { background:#fde68a; transition: background .6s; }
+    .leds { display:flex; gap:8px; flex-wrap:wrap; }
+    .led { width:26px; height:26px; border-radius:50%; background:#334155; box-shadow: inset 0 0 0 2px #1e293b; }
+    .led.on { background:#22c55e; box-shadow: 0 0 8px #22c55e; }
+    .small { color:#64748b; font-size:12px; }
+    pre { background:#0b1020; color:#dbeafe; border-radius:8px; padding:8px; min-height:120px; overflow:auto; }
+  </style>
+</head>
+<body>
+  <header>בקר-לי 8051 — MVP (HTML + JavaScript)</header>
+
+  <div class="layout">
+    <section class="panel">
+      <h2>עורך Assembly</h2>
+      <textarea id="code">; דוגמה בסיסית
+START:
+MOV A,#55H
+MOV P1,A
+INC A
+DJNZ R0,START
+SJMP START</textarea>
+
+      <div class="row">
+        <button id="runBtn">הרץ</button>
+        <button id="stepBtn" class="secondary">Step</button>
+        <button id="resetBtn" class="secondary">איפוס בקר</button>
+        <button id="stopBtn" class="secondary">עצירה</button>
+      </div>
+
+      <p class="small">פקודות נתמכות ב-MVP: MOV, SETB, CLR, INC, DEC, ADD, SUBB, SJMP, DJNZ.</p>
+    </section>
+
+    <section class="panel">
+      <h2>מצב הבקר</h2>
+      <div class="registers" id="regs"></div>
+      <h2 style="margin-top:10px">פורט P1 (LEDs)</h2>
+      <div class="leds" id="leds"></div>
+      <p class="small" id="pcLine">PC: 0</p>
+    </section>
+
+    <section class="panel">
+      <h2>הסבר פקודה</h2>
+      <pre id="explain"></pre>
+    </section>
+
+    <section class="panel">
+      <h2>לוג הרצה</h2>
+      <pre id="log"></pre>
+    </section>
+  </div>
+
+  <script>
+    const state = {
+      regs: { A:0, B:0, R0:3, R1:0, R2:0, R3:0, R4:0, R5:0, R6:0, R7:0, P1:0, PC:0 },
+      running: false,
+      timer: null,
+      lines: [],
+      labels: {}
+    };
+
+    const explainMap = {
+      MOV: "MOV מעביר ערך ממקור ליעד.",
+      SETB: "SETB מגדיר ביט ל-1.",
+      CLR: "CLR מאפס ביט ל-0.",
+      INC: "INC מגדיל ערך ב-1.",
+      DEC: "DEC מקטין ערך ב-1.",
+      ADD: "ADD מחבר ערך ל-A.",
+      SUBB: "SUBB מחסר ערך מ-A.",
+      SJMP: "SJMP קופץ ליעד באופן יחסי/תווית.",
+      DJNZ: "DJNZ מקטין ומקפיץ אם לא אפס."
+    };
+
+    function hex8(n){ return (n & 0xFF).toString(16).toUpperCase().padStart(2,'0') + 'H'; }
+    function parseValue(tok){
+      tok = tok.trim();
+      if (tok.startsWith('#')) tok = tok.slice(1);
+      if (/^[0-9A-F]+H$/i.test(tok)) return parseInt(tok,16) & 0xFF;
+      if (/^\d+$/.test(tok)) return Number(tok) & 0xFF;
+      if (state.regs[tok] !== undefined) return state.regs[tok] & 0xFF;
+      throw new Error('ערך לא חוקי: ' + tok);
+    }
+
+    function render(){
+      const regsDiv = document.getElementById('regs');
+      regsDiv.innerHTML = '';
+      Object.entries(state.regs).forEach(([k,v]) => {
+        const d = document.createElement('div');
+        d.className = 'reg';
+        d.id = 'reg-' + k;
+        d.innerHTML = `<b>${k}</b><span>${hex8(v)}</span>`;
+        regsDiv.appendChild(d);
+      });
+
+      const leds = document.getElementById('leds');
+      leds.innerHTML = '';
+      for (let i=7;i>=0;i--){
+        const bit = (state.regs.P1 >> i) & 1;
+        const led = document.createElement('div');
+        led.className = 'led ' + (bit ? 'on' : '');
+        led.title = `P1.${i}=${bit}`;
+        leds.appendChild(led);
+      }
+      document.getElementById('pcLine').textContent = 'PC: ' + state.regs.PC;
+    }
+
+    function markChanged(...names){
+      names.forEach(n => {
+        const el = document.getElementById('reg-' + n);
+        if (!el) return;
+        el.classList.add('changed');
+        setTimeout(() => el.classList.remove('changed'), 500);
+      });
+    }
+
+    function parseProgram(){
+      const raw = document.getElementById('code').value.split('\n');
+      state.lines = [];
+      state.labels = {};
+      raw.forEach((line) => {
+        const clean = line.split(';')[0].trim();
+        if (!clean) return;
+        if (clean.endsWith(':')) {
+          state.labels[clean.slice(0,-1)] = state.lines.length;
+          return;
+        }
+        state.lines.push(clean);
+      });
+      state.regs.PC = 0;
+      log('נטענה תוכנית עם ' + state.lines.length + ' פקודות');
+    }
+
+    function log(msg){
+      const el = document.getElementById('log');
+      el.textContent += msg + '\n';
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function executeOne(){
+      const pc = state.regs.PC;
+      if (pc < 0 || pc >= state.lines.length) {
+        stopRun();
+        return;
+      }
+
+      const line = state.lines[pc];
+      const [opRaw, ...rest] = line.split(/\s+/);
+      const op = opRaw.toUpperCase();
+      const args = rest.join(' ').split(',').map(s=>s.trim()).filter(Boolean);
+
+      document.getElementById('explain').textContent = `${line}\n${explainMap[op] || 'אין הסבר לפקודה זו.'}`;
+      state.regs.PC++;
+
+      try {
+        switch(op){
+          case 'MOV': {
+            const [dst, src] = args;
+            const v = parseValue(src);
+            if (state.regs[dst] === undefined) throw new Error('יעד לא נתמך: ' + dst);
+            state.regs[dst] = v; markChanged(dst); break;
+          }
+          case 'SETB': {
+            const [bit] = args; const [r,b] = bit.split('.');
+            state.regs[r] |= (1 << Number(b)); markChanged(r); break;
+          }
+          case 'CLR': {
+            const [bit] = args; const [r,b] = bit.split('.');
+            state.regs[r] &= ~(1 << Number(b)); markChanged(r); break;
+          }
+          case 'INC': { const [r] = args; state.regs[r]=(state.regs[r]+1)&0xFF; markChanged(r); break; }
+          case 'DEC': { const [r] = args; state.regs[r]=(state.regs[r]-1)&0xFF; markChanged(r); break; }
+          case 'ADD': { const [,src] = args; state.regs.A=(state.regs.A+parseValue(src))&0xFF; markChanged('A'); break; }
+          case 'SUBB': { const [,src] = args; state.regs.A=(state.regs.A-parseValue(src))&0xFF; markChanged('A'); break; }
+          case 'SJMP': {
+            const [label] = args;
+            state.regs.PC = label === '$' ? pc : (state.labels[label] ?? state.regs.PC);
+            markChanged('PC');
+            break;
+          }
+          case 'DJNZ': {
+            const [r,label] = args;
+            state.regs[r] = (state.regs[r]-1) & 0xFF;
+            if (state.regs[r] !== 0) state.regs.PC = state.labels[label] ?? state.regs.PC;
+            markChanged(r,'PC');
+            break;
+          }
+          default: throw new Error('פקודה לא נתמכת: ' + op);
+        }
+      } catch (e) {
+        log('שגיאה: ' + e.message + ' | בשורה: ' + line);
+        stopRun();
+      }
+
+      log(`PC=${pc} | ${line} | A=${hex8(state.regs.A)} P1=${hex8(state.regs.P1)}`);
+      render();
+    }
+
+    function run(){
+      if (state.running) return;
+      parseProgram();
+      state.running = true;
+      state.timer = setInterval(executeOne, 400);
+    }
+    function step(){ if (!state.lines.length) parseProgram(); executeOne(); }
+    function stopRun(){ state.running=false; if (state.timer) clearInterval(state.timer); state.timer=null; }
+    function reset(){
+      stopRun();
+      state.regs = { A:0, B:0, R0:3, R1:0, R2:0, R3:0, R4:0, R5:0, R6:0, R7:0, P1:0, PC:0 };
+      document.getElementById('log').textContent = '';
+      document.getElementById('explain').textContent = 'הבקר אופס.';
+      state.lines = [];
+      state.labels = {};
+      render();
+    }
+
+    document.getElementById('runBtn').onclick = run;
+    document.getElementById('stepBtn').onclick = step;
+    document.getElementById('stopBtn').onclick = stopRun;
+    document.getElementById('resetBtn').onclick = reset;
+
+    render();
+    document.getElementById('explain').textContent = 'מוכן להרצה.';
+  </script>
+</body>
+</html>
